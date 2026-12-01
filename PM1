@@ -1,0 +1,380 @@
+# Шпаргалка: ПМ-02, билет №1 (ISP, Odin, Thor, Magni, Modi, Loki)
+
+Домен: `yashin.daniil` (формат Фамилия.Имя), realm `YASHIN.DANIIL`, workgroup `YASHIN`. Пароль везде `P@ssw0rd`.
+Loki = `192.168.0.(N+12)`, дома N=5, значит `192.168.0.17`.
+Порядок: **ISP → Odin → Thor → Magni → Modi → Loki**. Vim: `i` правка, `Esc`, `:wq` сохранить.
+
+## 1. Подготовка и установка
+
+`X` = третье число подсети VMnet8 (`ip -br a`, интерфейс `vmnet8`, адрес `192.168.X.1/24`). Дома 159.
+
+Логика адресов: подсеть из диаграммы, первый адрес и последний служебные. `/30` даёт 2 адреса, `/28` даёт 14, `/24` даёт 254. Thor всегда первый, остальные по порядку. Шлюз это сосед на том же проводе в той же подсети.
+
+### VMware: адаптеры
+| ВМ | Adapter 1 | Adapter 2 | Adapter 3 |
+|---|---|---|---|
+| ISP | NAT | LAN0 | |
+| Odin | LAN1 (затычка) | LAN0 | LAN1 |
+| Thor | LAN1 | LAN2 | LAN3 |
+| Loki | LAN2 | | |
+| Magni, Modi | LAN3 | | |
+
+У всех: Connected и Connect at power on. Адаптеры на включённой ВМ не менять.
+Сегменты LAN0..LAN3 без пробелов (LAN Segments → Add).
+
+### Установка Alt (адреса и имя в установщике)
+Адрес должен ПОЯВИТЬСЯ в списке «IP-адреса» (впиши, выбери маску, нажми «Добавить»).
+
+| ВМ | Имя | Интерфейс | IP/маска | Шлюз | DNS |
+|---|---|---|---|---|---|
+| ISP | isp.yashin.daniil | ens33 | 192.168.X.50/24 | 192.168.X.2 | 8.8.8.8 |
+| | | ens34 | 172.16.1.1/24 | пусто | пусто |
+| Thor | thor.yashin.daniil | ens33 | 10.0.0.122/30 | 10.0.0.121 | 8.8.8.8 |
+| | | ens34 | 192.168.0.1/24 | пусто | пусто |
+| | | ens35 | 192.168.73.65/28 | пусто | пусто |
+| Magni | magni.yashin.daniil | ens33 | 192.168.73.66/28 | 192.168.73.65 | 8.8.8.8 |
+| Modi | modi.yashin.daniil | ens33 | 192.168.73.67/28 | 192.168.73.65 | 8.8.8.8 |
+| Loki | loki.yashin.daniil | ens33 | DHCP | | |
+
+Root `P@ssw0rd`, пользователь `user`. Установки запускай сразу, пока ставятся, настраивай Odin.
+
+## 2. ISP (Alt Server)
+
+**Сеть:** ens33 — `192.168.X.50/24`, шлюз `192.168.X.2`, DNS `8.8.8.8`; ens34 — `172.16.1.1/24`, шлюз нет, DNS нет.
+
+Если адреса нет, задать руками (X = подсеть NAT):
+
+```
+cat > /etc/net/ifaces/ens33/options <<'EOF'
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+NM_CONTROLLED=no
+CONFIG_IPV4=yes
+EOF
+echo "192.168.X.50/24" > /etc/net/ifaces/ens33/ipv4address
+echo "default via 192.168.X.2" > /etc/net/ifaces/ens33/ipv4route
+echo "nameserver 8.8.8.8" > /etc/net/ifaces/ens33/resolv.conf
+systemctl restart network
+```
+
+Маршрутизация и NAT:
+
+```
+vim /etc/net/sysctl.conf
+```
+(`net.ipv4.ip_forward = 1`)
+
+```
+systemctl restart network
+apt-get update
+apt-get install -y iptables
+iptables -t nat -A POSTROUTING -o ens33 -j MASQUERADE
+iptables-save > /etc/sysconfig/iptables
+systemctl enable --now iptables
+ping -c2 8.8.8.8
+```
+
+## 3. Odin (EcoRouter, admin/admin)
+
+**Сеть:** isp (ge0) — `172.16.1.2/24`, шлюз `172.16.1.1`, DNS `77.88.8.8`; int0 (ge1) — `10.0.0.121/30`, шлюз нет, DNS нет.
+
+Какой порт Интернет: сними Connected у адаптера 2 (LAN0), `show port brief`, DOWN = `isp` (дома `ge0`), верни галочку.
+В `configure terminal` пиши `do show ...`. `ping` без `-c2`.
+
+```
+enable
+configure terminal
+hostname odin
+ip domain-name yashin.daniil
+ip name-server 77.88.8.8
+ip route 0.0.0.0/0 172.16.1.1
+
+interface isp
+ ip nat outside
+ ip address 172.16.1.2/24
+exit
+
+interface int0
+ ip nat inside
+ ip address 10.0.0.121/30
+exit
+
+port ge0
+ service-instance isp
+  encapsulation untagged
+  connect ip interface isp
+ exit
+exit
+
+port ge1
+ service-instance int0
+  encapsulation untagged
+  connect ip interface int0
+ exit
+exit
+
+ip route 192.168.0.0/24 10.0.0.122
+ip route 192.168.73.64/28 10.0.0.122
+
+ip nat pool P1 10.0.0.122-10.0.0.122
+ip nat pool P2 192.168.0.1-192.168.0.254
+ip nat pool P3 192.168.73.65-192.168.73.78
+security none
+ip nat source dynamic inside-to-outside pool P1 overload interface isp
+ip nat source dynamic inside-to-outside pool P2 overload interface isp
+ip nat source dynamic inside-to-outside pool P3 overload interface isp
+
+end
+write memory
+```
+
+Проверка: `show port brief`, `show ip int brief`, `show running-config`, `ping 172.16.1.1`, `ping 8.8.8.8` (стоп `Ctrl+C`).
+
+### Odin без ISP (NAT VMware напрямую)
+Заменить две вещи: `ip route 0.0.0.0/0 192.168.X.2` и на `isp` адрес `192.168.X.100/24`.
+
+## 4. Thor
+
+**Сеть:** ens33 — `10.0.0.122/30`, шлюз `10.0.0.121`, DNS `8.8.8.8`; ens34 — `192.168.0.1/24`, шлюз нет, DNS нет; ens35 — `192.168.73.65/28`, шлюз нет, DNS нет.
+
+```
+ip -c a
+ping -c2 10.0.0.121
+ping -c2 8.8.8.8
+```
+
+Если маски неверные:
+
+```
+echo "192.168.0.1/24"   > /etc/net/ifaces/ens34/ipv4address
+echo "192.168.73.65/28" > /etc/net/ifaces/ens35/ipv4address
+systemctl restart network
+```
+
+Маршрутизация (NAT на Thor НЕ делаем):
+
+```
+vim /etc/net/sysctl.conf
+```
+(`net.ipv4.ip_forward = 1`)
+
+```
+systemctl restart network
+sysctl net.ipv4.ip_forward
+```
+
+SSH:
+
+```
+vim /etc/openssh/sshd_config
+```
+(Port 1224, PermitRootLogin yes, PasswordAuthentication yes; убрать `#`)
+
+```
+passwd root
+systemctl enable --now sshd
+systemctl restart sshd
+ss -tlnp | grep 1224
+```
+
+DHCP:
+
+```
+apt-get update
+apt-get install -y dhcp-server
+vim /etc/sysconfig/dhcpd
+```
+(`DHCPDARGS=ens34`)
+
+```
+vim /etc/dhcp/dhcpd.conf
+```
+
+```
+authoritative;
+default-lease-time 900;
+max-lease-time 7200;
+
+subnet 192.168.0.0 netmask 255.255.255.0 {
+  range 192.168.0.100 192.168.0.200;
+  option routers 192.168.0.1;
+  option domain-name-servers 192.168.73.66;
+  option domain-name "yashin.daniil";
+
+  host loki {
+    hardware ethernet <MAC_LOKI>;
+    fixed-address 192.168.0.17;
+  }
+}
+```
+
+```
+dhcpd -t
+systemctl enable --now dhcpd
+systemctl status dhcpd
+```
+
+MAC Loki: настройки ВМ Loki, Network Adapter, Advanced. Если падает: `journalctl -xeu dhcpd | tail -40`.
+
+## 5. Magni (контроллер домена)
+
+**Сеть:** ens33 — `192.168.73.66/28`, шлюз `192.168.73.65`, DNS `8.8.8.8` (после Samba DNS `127.0.0.1`).
+
+```
+hostname -f
+ping -c2 192.168.73.65
+ping -c2 8.8.8.8
+apt-get update
+apt-get install -y task-samba-dc
+systemctl disable --now bind slapd 2>/dev/null
+rm -f /etc/samba/smb.conf
+rm -rf /var/cache/samba /var/lib/samba
+mkdir -p /var/lib/samba/sysvol
+```
+
+Provision ОДНОЙ СТРОКОЙ:
+
+```
+samba-tool domain provision --realm=YASHIN.DANIIL --domain=YASHIN --adminpass='P@ssw0rd' --dns-backend=SAMBA_INTERNAL --server-role=dc --option="dns forwarder=8.8.8.8"
+```
+
+Только ПОСЛЕ provision:
+
+```
+cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
+vim /etc/net/ifaces/ens33/resolv.conf
+```
+
+Содержимое файла (не 128.0.0.1!):
+
+```
+nameserver 127.0.0.1
+search yashin.daniil
+```
+
+```
+systemctl enable --now samba
+systemctl restart network
+```
+
+SSH как на Thor (Port 1224, PermitRootLogin yes, PasswordAuthentication yes, `passwd root`, `systemctl enable --now sshd`, `systemctl restart sshd`).
+
+Проверка (пароль вводить ПОСЛЕ команды, английская раскладка):
+
+```
+samba-tool domain info 127.0.0.1
+kinit administrator@YASHIN.DANIIL
+klist
+samba-tool dns zonelist 127.0.0.1 -U Administrator
+samba-tool user create user1 'P@ssw0rd'
+```
+
+Ошибка `Failed DNS update with exit code 29` в журнале Samba безвредна.
+
+## 6. Modi
+
+**Сеть:** ens33 — `192.168.73.67/28`, шлюз `192.168.73.65`, DNS `8.8.8.8`.
+
+Если нет адреса (`Network is unreachable`):
+
+```
+cat > /etc/net/ifaces/ens33/options <<'EOF'
+TYPE=eth
+BOOTPROTO=static
+DISABLED=no
+NM_CONTROLLED=no
+CONFIG_IPV4=yes
+EOF
+echo "192.168.73.67/28" > /etc/net/ifaces/ens33/ipv4address
+echo "default via 192.168.73.65" > /etc/net/ifaces/ens33/ipv4route
+echo "nameserver 8.8.8.8" > /etc/net/ifaces/ens33/resolv.conf
+systemctl restart network
+```
+
+SSH:
+
+```
+vim /etc/openssh/sshd_config
+passwd root
+systemctl enable --now sshd
+systemctl restart sshd
+ss -tlnp | grep 1224
+ping -c2 192.168.73.65
+ping -c2 8.8.8.8
+```
+
+## 7. Loki
+
+**Сеть:** ens33 — DHCP, получит `192.168.0.17/24` (резерв N+12), шлюз `192.168.0.1`, DNS `192.168.73.66`.
+
+```
+systemctl restart network
+ip -c a
+cat /etc/resolv.conf
+ping -c2 8.8.8.8
+apt-get update && apt-get install -y task-auth-ad-sssd gpui gpupdate admc
+```
+
+Если `Unable to lock`: подожди 2-3 минуты, повтори.
+
+```
+system-auth write ad yashin.daniil loki YASHIN 'administrator' 'P@ssw0rd'
+reboot
+```
+
+После перезагрузки: `getent passwd user1@yashin.daniil`.
+
+SSH-конфиг и Ansible:
+
+```
+apt-get install -y ansible sshpass
+vim ~/.ssh/config
+```
+
+```
+Host thor
+  HostName 192.168.0.1
+  User root
+  Port 1224
+Host magni
+  HostName 192.168.73.66
+  User root
+  Port 1224
+Host modi
+  HostName 192.168.73.67
+  User root
+  Port 1224
+```
+
+```
+vim /etc/ansible/hosts
+```
+
+```
+[clients]
+thor ansible_host=192.168.0.1
+magni ansible_host=192.168.73.66
+modi ansible_host=192.168.73.67
+
+[clients:vars]
+ansible_user=root
+ansible_password=P@ssw0rd
+ansible_port=1224
+```
+
+```
+vim /etc/ansible/ansible.cfg
+```
+
+```
+[defaults]
+inventory = /etc/ansible/hosts
+host_key_checking = False
+```
+
+```
+ansible -m ping all
+```
+
+Три `SUCCESS` и `pong`. Если Permission denied, на Thor/Magni/Modi задать `passwd root`.
